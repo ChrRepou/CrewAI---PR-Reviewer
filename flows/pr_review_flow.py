@@ -18,6 +18,7 @@ from crewai.project import load_crew
 
 from models.pr_review_state import PRReviewState
 from models.final_pr_review import FinalPRReview
+from guardrails.review_guardrail import sanitize_review
 
 from services.pr_context_service import PRContextService
 from services.review_formatter import ReviewFormatter
@@ -154,6 +155,19 @@ class PRReviewFlow(Flow[PRReviewState]):
                 )
 
             self.state.final_review = result.pydantic
+            # Preserve prior reviewer omissions even if the lead overlooks them.
+            prior_limits = []
+            for task_output in getattr(result, "tasks_output", [])[:-1]:
+                prior = getattr(task_output, "pydantic", None)
+                if prior is not None:
+                    prior_limits.extend(getattr(prior, "limitations", []))
+            self.state.final_review.limitations = list(dict.fromkeys(
+                [*self.state.final_review.limitations, *prior_limits]
+            ))
+            if any(x.startswith("Omitted finding at ") for x in prior_limits):
+                if self.state.final_review.review_status == "no_blocking_findings":
+                    from models.final_pr_review import ReviewStatus
+                    self.state.final_review.review_status = ReviewStatus.NEEDS_HUMAN_REVIEW
 
             if result.token_usage is not None:
 
@@ -205,6 +219,8 @@ class PRReviewFlow(Flow[PRReviewState]):
                     self.state.final_review.model_dump()
                 )
             )
+
+            self.state.final_review = sanitize_review(self.state.final_review)
 
             self.validate_reviewed_pr()
 
@@ -544,7 +560,7 @@ class PRReviewFlow(Flow[PRReviewState]):
             )
 
             self.state.github_comment_url = (
-                result["comment_url"]
+                result["html_url"]
             )
 
             print("GitHub summary published successfully.")
@@ -582,17 +598,17 @@ class PRReviewFlow(Flow[PRReviewState]):
 
                 statistics = (
                     self.state.inline_comment_results
-                    .get("statistics", {})
+                    
                 )
 
                 print(
                     f"Published comments: "
-                    f"{statistics.get('published', 0)}"
+                    f"{len(statistics.get('published', []))}"
                 )
 
                 print(
                     f"Skipped comments: "
-                    f"{statistics.get('skipped', 0)}"
+                    f"{len(statistics.get('skipped', []))}"
                 )
 
             else:

@@ -19,9 +19,10 @@ def main():
 
     try:
 
-        flow.plot(
-            str(PROJECT_ROOT / "pr_review_flow")
-        )
+        # Plot only when explicitly requested (avoid CI browser launch).
+        import os
+        if os.getenv("PLOT_FLOW", "false").lower() == "true":
+            flow.plot(str(PROJECT_ROOT / "pr_review_flow"))
 
         result = flow.kickoff()
 
@@ -30,7 +31,7 @@ def main():
             flow.state.status
         )
 
-        if flow.state.status == "failed":
+        if flow.state.status not in {"completed", "awaiting_github_human_review"}:
             raise RuntimeError(
                 flow.state.error or "Review failed."
             )

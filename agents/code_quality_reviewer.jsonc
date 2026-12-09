@@ -63,6 +63,8 @@
 
     // Allow this agent to delegate tasks to other agents in the crew
     "allow_delegation": false,
+    "max_iter": 4,
+    "max_retry_limit": 1,
 
     // Maximum reasoning iterations per task (prevents infinite loops)
     // "max_iter": 25,
