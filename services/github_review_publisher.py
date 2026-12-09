@@ -1,28 +1,17 @@
+
+import hashlib
+import os
 import re
+from typing import Any
+
 import requests
-
-from hashlib import sha256
-from html import escape
-
-from models.final_pr_review import FinalPRReview
 
 
 class GitHubReviewPublisher:
 
-    BASE_URL = "https://api.github.com"
-
-    COMMENT_MARKER = "<!-- crewai-pr-review -->"
-
-    SEVERITY_ICONS = {
-        "critical": "🔴",
-        "high": "🟠",
-        "medium": "🟡",
-        "low": "🟢"
-    }
-
-    # --------------------------------------------------
-    # Initialization
-    # --------------------------------------------------
+    API_BASE_URL = "https://api.github.com"
+    REVIEW_MARKER = "<!-- crewai-pr-review -->"
+    INLINE_MARKER = "crewai-inline-review"
 
     def __init__(
         self,
@@ -30,102 +19,114 @@ class GitHubReviewPublisher:
         repository: str,
         pr_number: int
     ):
-
         if not token:
-            raise ValueError("GitHub token is missing.")
+            raise ValueError("GitHub token is required.")
 
         if not re.fullmatch(
-            r"[\w.-]+/[\w.-]+",
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
             repository
         ):
-            raise ValueError("Invalid GitHub repository.")
+            raise ValueError(
+                "Repository must use the owner/repository format."
+            )
 
-        if pr_number < 1:
+        if int(pr_number) <= 0:
             raise ValueError("Invalid pull request number.")
 
+        self.token = token
         self.repository = repository
-        self.pr_number = pr_number
+        self.pr_number = int(pr_number)
+
+        self.repo_path = f"/repos/{self.repository}"
+        self.pr_path = (
+            f"{self.repo_path}/pulls/{self.pr_number}"
+        )
 
         self.session = requests.Session()
 
         self.session.headers.update({
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {self.token}",
             "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28"
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "CrewAI-PR-Reviewer"
         })
 
+        self._comment_author_id = None
+
     # --------------------------------------------------
-    # HTTP Request
+    # HTTP CLIENT
     # --------------------------------------------------
 
-    def _request(self, method, path, **kwargs):
+    def _request(
+        self,
+        method: str,
+        endpoint: str,
+        **kwargs
+    ) -> Any:
+
+        url = f"{self.API_BASE_URL}{endpoint}"
 
         try:
             response = self.session.request(
                 method=method,
-                url=f"{self.BASE_URL}{path}",
+                url=url,
                 timeout=30,
-                allow_redirects=False,
                 **kwargs
             )
 
-        except requests.RequestException as error:
+        except requests.RequestException as exc:
             raise RuntimeError(
-                "Failed to communicate with GitHub."
-            ) from error
+                "GitHub API request failed."
+            ) from exc
 
-        if not 200 <= response.status_code < 300:
-
-            error_messages = {
-                401: "Invalid or expired GitHub token.",
-                403: "Insufficient permissions or rate limit exceeded.",
-                404: "Repository or pull request not found.",
-                422: "GitHub rejected the request parameters."
-            }
-
-            message = error_messages.get(
-                response.status_code,
-                "Unexpected GitHub API error."
-            )
+        if not response.ok:
+            try:
+                message = response.json().get(
+                    "message",
+                    "Unknown GitHub API error"
+                )
+            except ValueError:
+                message = "Invalid GitHub API response."
 
             raise RuntimeError(
-                f"GitHub API HTTP "
+                f"GitHub API returned HTTP "
                 f"{response.status_code}: {message}"
             )
 
-        return response.json()
+        if response.status_code == 204:
+            return None
 
-    # --------------------------------------------------
-    # Pagination Helper
-    # --------------------------------------------------
+        return response.json()
 
     def _get_paginated(
         self,
-        path: str,
-        max_results: int | None = None
-    ):
+        endpoint: str
+    ) -> list[dict]:
 
         results = []
         page = 1
 
         while True:
-
-            response = self._request(
+            items = self._request(
                 "GET",
-                path,
+                endpoint,
                 params={
                     "per_page": 100,
                     "page": page
                 }
             )
 
-            results.extend(response)
+            if not isinstance(items, list):
+                raise RuntimeError(
+                    "Expected a paginated GitHub response."
+                )
 
-            if max_results is not None:
-                if len(results) >= max_results:
-                    return results[:max_results]
+            if not items:
+                break
 
-            if len(response) < 100:
+            results.extend(items)
+
+            if len(items) < 100:
                 break
 
             page += 1
@@ -133,15 +134,49 @@ class GitHubReviewPublisher:
         return results
 
     # --------------------------------------------------
-    # Pull Request Information
+    # AUTHENTICATION
     # --------------------------------------------------
 
-    def get_pull_request(self):
+    def get_authenticated_user(self) -> dict:
 
         return self._request(
             "GET",
-            f"/repos/{self.repository}"
-            f"/pulls/{self.pr_number}"
+            "/user"
+        )
+
+    def get_comment_author_id(self) -> int:
+
+        if self._comment_author_id is not None:
+            return self._comment_author_id
+
+        # GitHub Actions environment
+        if os.getenv("GITHUB_ACTIONS") == "true":
+
+            bot = self._request(
+                "GET",
+                "/users/github-actions%5Bbot%5D"
+            )
+
+            self._comment_author_id = bot["id"]
+
+        # Local execution using a PAT
+        else:
+
+            user = self.get_authenticated_user()
+
+            self._comment_author_id = user["id"]
+
+        return self._comment_author_id
+
+    # --------------------------------------------------
+    # PULL REQUEST VALIDATION
+    # --------------------------------------------------
+
+    def get_pull_request(self) -> dict:
+
+        return self._request(
+            "GET",
+            self.pr_path
         )
 
     def get_head_sha(self) -> str:
@@ -153,59 +188,47 @@ class GitHubReviewPublisher:
     def validate_pull_request(
         self,
         reviewed_head_sha: str | None = None
-    ):
+    ) -> dict:
 
         pull_request = self.get_pull_request()
 
         if pull_request["state"] != "open":
-            raise ValueError("Pull request is not open.")
+            raise RuntimeError(
+                f"Pull request #{self.pr_number} is not open."
+            )
 
-        current_sha = pull_request["head"]["sha"]
+        current_head_sha = pull_request["head"]["sha"]
 
         if (
-            reviewed_head_sha is not None
-            and current_sha != reviewed_head_sha
+            reviewed_head_sha
+            and current_head_sha != reviewed_head_sha
         ):
-            raise ValueError(
-                "The pull request has changed since "
-                "the review was generated."
+            raise RuntimeError(
+                "The pull request changed during the review. "
+                "Publishing was cancelled to avoid posting "
+                "outdated findings."
             )
 
         return pull_request
 
     # --------------------------------------------------
-    # Authentication
+    # CHANGED FILES
     # --------------------------------------------------
 
-    def get_authenticated_user(self):
-
-        return self._request(
-            "GET",
-            "/user"
-        )
-
-    # --------------------------------------------------
-    # Changed Files
-    # --------------------------------------------------
-
-    def get_changed_files(self):
+    def get_changed_files(self) -> list[dict]:
 
         return self._get_paginated(
-            f"/repos/{self.repository}"
-            f"/pulls/{self.pr_number}/files",
-            max_results=3000
+            f"{self.pr_path}/files"
         )
-
-    # --------------------------------------------------
-    # Extract Added Lines From GitHub Diff
-    # --------------------------------------------------
 
     @staticmethod
     def extract_added_lines(patch: str) -> set[int]:
 
         added_lines = set()
+        new_line_number = None
 
-        current_line = None
+        if not patch:
+            return added_lines
 
         for line in patch.splitlines():
 
@@ -217,7 +240,7 @@ class GitHubReviewPublisher:
                     line
                 )
 
-                current_line = (
+                new_line_number = (
                     int(match.group(1))
                     if match
                     else None
@@ -225,413 +248,482 @@ class GitHubReviewPublisher:
 
                 continue
 
-            if current_line is None:
+            if new_line_number is None:
                 continue
 
             if line.startswith("+"):
 
-                added_lines.add(current_line)
-
-                current_line += 1
+                added_lines.add(new_line_number)
+                new_line_number += 1
 
             elif line.startswith("-"):
 
+                # Deleted lines do not exist in the new file.
                 continue
 
             elif line.startswith(" "):
 
-                current_line += 1
+                # Unchanged context line.
+                new_line_number += 1
 
         return added_lines
 
-    # --------------------------------------------------
-    # Generate Valid Inline Comment Locations
-    # --------------------------------------------------
+    def get_valid_comment_locations(
+        self
+    ) -> dict[str, set[int]]:
 
-    def get_valid_comment_locations(self):
+        locations = {}
 
-        changed_files = self.get_changed_files()
+        for changed_file in self.get_changed_files():
 
-        return {
-            file["filename"]: self.extract_added_lines(
-                file.get("patch") or ""
+            if changed_file.get("status") == "removed":
+                continue
+
+            filename = changed_file["filename"]
+
+            patch = changed_file.get("patch") or ""
+
+            locations[filename] = (
+                self.extract_added_lines(patch)
             )
-            for file in changed_files
-        }
+
+        return locations
 
     # --------------------------------------------------
-    # Retrieve Existing Summary Comments
+    # SUMMARY COMMENT MANAGEMENT
     # --------------------------------------------------
 
-    def get_existing_comments(self):
+    def get_existing_comments(self) -> list[dict]:
 
         return self._get_paginated(
-            f"/repos/{self.repository}"
-            f"/issues/{self.pr_number}/comments"
+            f"{self.repo_path}/issues/"
+            f"{self.pr_number}/comments"
         )
 
-    # --------------------------------------------------
-    # Find Existing CrewAI Summary
-    # --------------------------------------------------
+    def find_existing_review(self) -> dict | None:
 
-    def find_existing_review(self):
+        user_id = self.get_comment_author_id()
 
-        user_id = self.get_authenticated_user()["id"]
-
-        comments = self.get_existing_comments()
-
-        for comment in comments:
+        for comment in self.get_existing_comments():
 
             body = comment.get("body") or ""
 
-            author = comment.get("user") or {}
+            author_id = (
+                comment.get("user") or {}
+            ).get("id")
 
             if (
-                body.startswith(self.COMMENT_MARKER)
-                and author.get("id") == user_id
+                self.REVIEW_MARKER in body
+                and author_id == user_id
             ):
                 return comment
 
         return None
 
-    # --------------------------------------------------
-    # Create Summary Comment
-    # --------------------------------------------------
-
-    def create_comment(self, markdown: str):
+    def create_comment(self, body: str) -> dict:
 
         return self._request(
             "POST",
-            f"/repos/{self.repository}"
-            f"/issues/{self.pr_number}/comments",
+            f"{self.repo_path}/issues/"
+            f"{self.pr_number}/comments",
             json={
-                "body": markdown
+                "body": body
             }
         )
-
-    # --------------------------------------------------
-    # Update Summary Comment
-    # --------------------------------------------------
 
     def update_comment(
         self,
         comment_id: int,
-        markdown: str
-    ):
+        body: str
+    ) -> dict:
 
         return self._request(
             "PATCH",
-            f"/repos/{self.repository}"
-            f"/issues/comments/{comment_id}",
+            f"{self.repo_path}/issues/"
+            f"comments/{comment_id}",
             json={
-                "body": markdown
+                "body": body
             }
         )
 
     # --------------------------------------------------
-    # Publish Summary Report
+    # PUBLISH REVIEW SUMMARY
     # --------------------------------------------------
 
     def publish(
         self,
         markdown: str,
         reviewed_head_sha: str | None = None
-    ):
-
-        if not markdown.strip():
-            raise ValueError("Review report is empty.")
-
-        if not markdown.startswith(self.COMMENT_MARKER):
-
-            markdown = (
-                f"{self.COMMENT_MARKER}\n\n"
-                f"{markdown}"
-            )
-
-        if len(markdown) > 60000:
-            raise ValueError("Review report is too large.")
-
-        self.validate_pull_request(reviewed_head_sha)
-
-        existing_review = self.find_existing_review()
-
-        self.validate_pull_request(reviewed_head_sha)
-
-        if existing_review:
-
-            print("Updating existing CrewAI review...")
-
-            result = self.update_comment(
-                comment_id=existing_review["id"],
-                markdown=markdown
-            )
-
-            action = "updated"
-
-        else:
-
-            print("Creating CrewAI review comment...")
-
-            result = self.create_comment(markdown)
-
-            action = "created"
-
-        return {
-            "action": action,
-            "comment_id": result["id"],
-            "comment_url": result["html_url"]
-        }
-
-    # --------------------------------------------------
-    # Text Formatting Helpers
-    # --------------------------------------------------
-
-    @staticmethod
-    def enum_value(value):
-
-        return str(
-            getattr(value, "value", value)
-        )
-
-    @staticmethod
-    def safe(value):
-
-        return (
-            escape(str(value))
-            .replace("@", "&#64;")
-            .replace("`", "&#96;")
-            .replace("[", "&#91;")
-            .replace("]", "&#93;")
-        )
-
-    # --------------------------------------------------
-    # Format Inline Review Comment
-    # --------------------------------------------------
-
-    def format_inline_comment(self, finding):
-
-        severity = self.enum_value(finding.severity)
-
-        category = self.enum_value(finding.category)
-
-        confidence = self.enum_value(finding.confidence)
-
-        icon = self.SEVERITY_ICONS.get(
-            severity,
-            "⚪"
-        )
-
-        return "\n".join([
-            f"### {icon} {self.safe(finding.title)}",
-            "",
-            f"**Severity:** {self.safe(severity.upper())}",
-            "",
-            f"**Category:** {self.safe(category)}",
-            "",
-            f"**Confidence:** {self.safe(confidence)}",
-            "",
-            "#### Description",
-            "",
-            self.safe(finding.description),
-            "",
-            "#### Evidence",
-            "",
-            f"<pre>{self.safe(finding.evidence)}</pre>",
-            "",
-            "#### Impact",
-            "",
-            self.safe(finding.impact),
-            "",
-            "#### Suggested Fix",
-            "",
-            self.safe(finding.suggested_fix),
-            "",
-            "---",
-            "*Generated by CrewAI PR Review. "
-            "Human verification is required.*"
-        ])
-
-    # --------------------------------------------------
-    # Retrieve Existing Inline Comments
-    # --------------------------------------------------
-
-    def get_existing_inline_comments(self):
-
-        return self._get_paginated(
-            f"/repos/{self.repository}"
-            f"/pulls/{self.pr_number}/comments"
-        )
-
-    # --------------------------------------------------
-    # Generate Unique Finding Fingerprint
-    # --------------------------------------------------
-
-    @staticmethod
-    def generate_fingerprint(
-        commit_id: str,
-        finding
-    ) -> str:
-
-        value = (
-            f"{commit_id}:"
-            f"{finding.file}:"
-            f"{finding.line_number}:"
-            f"{finding.title}"
-        )
-
-        return sha256(
-            value.encode("utf-8")
-        ).hexdigest()[:20]
-
-    # --------------------------------------------------
-    # Publish Inline Comments
-    # --------------------------------------------------
-
-    def publish_inline_comments(
-        self,
-        review: FinalPRReview,
-        reviewed_head_sha: str,
-        dry_run: bool = True
-    ):
-
-        if not reviewed_head_sha:
-            raise ValueError("Reviewed commit SHA is missing.")
+    ) -> dict:
 
         pull_request = self.validate_pull_request(
             reviewed_head_sha
         )
 
-        commit_id = pull_request["head"]["sha"]
+        reviewed_head_sha = (
+            reviewed_head_sha
+            or pull_request["head"]["sha"]
+        )
 
-        valid_lines = self.get_valid_comment_locations()
+        if not markdown or not markdown.strip():
+            raise ValueError(
+                "Cannot publish an empty review."
+            )
 
-        user_id = self.get_authenticated_user()["id"]
+        if self.REVIEW_MARKER not in markdown:
+
+            markdown = (
+                f"{self.REVIEW_MARKER}\n\n"
+                f"{markdown}"
+            )
+
+        existing_review = self.find_existing_review()
+
+        # Validate again immediately before publishing.
+        self.validate_pull_request(reviewed_head_sha)
+
+        if existing_review:
+
+            print(
+                "Updating existing CrewAI review..."
+            )
+
+            comment = self.update_comment(
+                existing_review["id"],
+                markdown
+            )
+
+        else:
+
+            print(
+                "Creating new CrewAI review..."
+            )
+
+            comment = self.create_comment(
+                markdown
+            )
+
+        print(
+            "Review successfully published:\n"
+            f"{comment.get('html_url', '')}"
+        )
+
+        return comment
+
+    # --------------------------------------------------
+    # INLINE REVIEW COMMENTS
+    # --------------------------------------------------
+
+    def get_existing_inline_comments(
+        self
+    ) -> list[dict]:
+
+        return self._get_paginated(
+            f"{self.pr_path}/comments"
+        )
+
+    @staticmethod
+    def _normalize_model(value: Any) -> dict:
+
+        if isinstance(value, dict):
+            return value
+
+        if hasattr(value, "model_dump"):
+            return value.model_dump(mode="json")
+
+        raise TypeError(
+            "Expected a dictionary or Pydantic model."
+        )
+
+    def _create_fingerprint(
+        self,
+        finding: dict
+    ) -> str:
+
+        identifier = "|".join([
+            str(finding.get("file", "")),
+            str(finding.get("line_number", "")),
+            str(finding.get("category", "")),
+            str(finding.get("title", "")).strip().lower()
+        ])
+
+        return hashlib.sha256(
+            identifier.encode("utf-8")
+        ).hexdigest()[:20]
+
+    def _build_inline_body(
+        self,
+        finding: dict,
+        fingerprint: str
+    ) -> str:
+
+        severity = str(
+            finding.get("severity", "unknown")
+        ).lower()
+
+        severity_icons = {
+            "critical": "🔴",
+            "high": "🟠",
+            "medium": "🟡",
+            "low": "🔵"
+        }
+
+        icon = severity_icons.get(
+            severity,
+            "⚪"
+        )
+
+        category = str(
+            finding.get("category", "general")
+        ).replace("_", " ").title()
+
+        title = finding.get(
+            "title",
+            "Review finding"
+        )
+
+        description = finding.get(
+            "description",
+            ""
+        )
+
+        impact = finding.get(
+            "impact",
+            ""
+        )
+
+        suggested_fix = finding.get(
+            "suggested_fix",
+            ""
+        )
+
+        confidence = finding.get(
+            "confidence",
+            "unknown"
+        )
+
+        return (
+            f"<!-- {self.INLINE_MARKER}:{fingerprint} -->\n\n"
+            f"### {icon} {title}\n\n"
+            f"**Severity:** {severity.upper()}\n\n"
+            f"**Category:** {category}\n\n"
+            f"**Confidence:** {confidence}\n\n"
+            f"**Description**\n\n"
+            f"{description}\n\n"
+            f"**Impact**\n\n"
+            f"{impact}\n\n"
+            f"**Suggested fix**\n\n"
+            f"{suggested_fix}\n\n"
+            f"---\n"
+            f"*Generated by CrewAI PR Reviewer. "
+            f"Human verification is required.*"
+        )
+
+    def create_inline_comment(
+        self,
+        body: str,
+        path: str,
+        line: int,
+        commit_id: str
+    ) -> dict:
+
+        return self._request(
+            "POST",
+            f"{self.pr_path}/comments",
+            json={
+                "body": body,
+                "commit_id": commit_id,
+                "path": path,
+                "line": line,
+                "side": "RIGHT"
+            }
+        )
+
+    def publish_inline_comments(
+        self,
+        review: Any,
+        reviewed_head_sha: str,
+        dry_run: bool = True
+    ) -> dict:
+
+        if not reviewed_head_sha:
+            raise ValueError(
+                "A reviewed commit SHA is required "
+                "for inline comments."
+            )
+
+        review = self._normalize_model(review)
+
+        # Support both the review model and saved JSON report.
+        if "review" in review:
+            review = self._normalize_model(
+                review["review"]
+            )
+
+        findings = review.get("findings", [])
+
+        self.validate_pull_request(
+            reviewed_head_sha
+        )
+
+        valid_locations = (
+            self.get_valid_comment_locations()
+        )
+
+        user_id = self.get_comment_author_id()
 
         existing_comments = (
             self.get_existing_inline_comments()
         )
 
-        existing_markers = {
-            (comment.get("body") or "").split("\n", 1)[0]
+        existing_bodies = [
+            comment.get("body") or ""
             for comment in existing_comments
-            if (comment.get("user") or {}).get("id") == user_id
+            if (
+                (comment.get("user") or {}).get("id")
+                == user_id
+                and comment.get("commit_id")
+                == reviewed_head_sha
+            )
+        ]
+
+        results = {
+            "dry_run": dry_run,
+            "published": [],
+            "would_publish": [],
+            "skipped": [],
+            "errors": []
         }
 
-        published = []
-        skipped = []
-        planned = []
+        for raw_finding in findings:
 
-        for finding in review.findings:
-
-            confidence = self.enum_value(
-                finding.confidence
+            finding = self._normalize_model(
+                raw_finding
             )
 
-            # Only confirmed findings become inline comments.
+            path = finding.get("file")
+            line = finding.get("line_number")
 
-            if confidence != "confirmed":
+            finding_info = {
+                "file": path,
+                "line_number": line,
+                "title": finding.get("title")
+            }
 
-                skipped.append({
-                    "title": finding.title,
-                    "reason": "Finding requires verification"
+            # Only publish confirmed findings.
+            if finding.get("confidence") != "confirmed":
+
+                results["skipped"].append({
+                    **finding_info,
+                    "reason": "Finding requires verification."
                 })
 
                 continue
 
-            # Validate file and line number against the diff.
-
-            if finding.line_number not in valid_lines.get(
-                finding.file,
-                set()
+            # Validate the affected file and line.
+            if (
+                not path
+                or type(line) is not int
+                or line <= 0
+                or path not in valid_locations
+                or line not in valid_locations[path]
             ):
 
-                skipped.append({
-                    "title": finding.title,
-                    "reason": "Line is not an added PR line"
+                results["skipped"].append({
+                    **finding_info,
+                    "reason": (
+                        "Finding is not on an added PR line."
+                    )
                 })
 
                 continue
 
-            # Generate a unique identifier.
-
-            fingerprint = self.generate_fingerprint(
-                commit_id,
-                finding
+            fingerprint = (
+                self._create_fingerprint(finding)
             )
 
             marker = (
-                f"<!-- crewai-inline:{fingerprint} -->"
+                f"<!-- {self.INLINE_MARKER}:"
+                f"{fingerprint} -->"
             )
 
             # Prevent duplicate comments.
+            if any(
+                marker in body
+                for body in existing_bodies
+            ):
 
-            if marker in existing_markers:
-
-                skipped.append({
-                    "title": finding.title,
-                    "reason": "Comment already exists"
+                results["skipped"].append({
+                    **finding_info,
+                    "reason": "Duplicate inline comment."
                 })
 
                 continue
 
-            body = (
-                f"{marker}\n\n"
-                f"{self.format_inline_comment(finding)}"
+            body = self._build_inline_body(
+                finding,
+                fingerprint
             )
 
-            payload = {
-                "body": body,
-                "commit_id": commit_id,
-                "path": finding.file,
-                "line": finding.line_number,
-                "side": "RIGHT"
-            }
-
-            # Dry run: prepare the comment without publishing.
-
+            # Preview without publishing.
             if dry_run:
 
-                planned.append(payload)
+                results["would_publish"].append({
+                    **finding_info,
+                    "body": body
+                })
 
-                existing_markers.add(marker)
+                existing_bodies.append(body)
 
                 continue
 
-            # Revalidate the PR immediately before writing.
-
+            # Stop if the reviewed commit is outdated.
             self.validate_pull_request(
                 reviewed_head_sha
             )
 
-            result = self._request(
-                "POST",
-                f"/repos/{self.repository}"
-                f"/pulls/{self.pr_number}/comments",
-                json=payload
-            )
+            try:
 
-            existing_markers.add(marker)
+                comment = self.create_inline_comment(
+                    body=body,
+                    path=path,
+                    line=line,
+                    commit_id=reviewed_head_sha
+                )
 
-            published.append({
-                "title": finding.title,
-                "file": finding.file,
-                "line": finding.line_number,
-                "comment_id": result["id"],
-                "url": result["html_url"]
-            })
+                existing_bodies.append(body)
 
-            print(
-                f"Published: {finding.file}:"
-                f"{finding.line_number}"
-            )
+                results["published"].append({
+                    **finding_info,
+                    "comment_id": comment["id"],
+                    "url": comment.get("html_url")
+                })
 
-        return {
-            "published": published,
-            "skipped": skipped,
-            "planned": planned,
-            "statistics": {
-                "published": len(published),
-                "skipped": len(skipped),
-                "planned": len(planned)
-            }
-        }
+            except RuntimeError as exc:
+
+                results["errors"].append({
+                    **finding_info,
+                    "error": str(exc)
+                })
+
+        print(
+            "\nInline review results:"
+        )
+
+        print(
+            f"  Published: {len(results['published'])}"
+        )
+
+        print(
+            f"  Would publish: {len(results['would_publish'])}"
+        )
+
+        print(
+            f"  Skipped: {len(results['skipped'])}"
+        )
+
+        print(
+            f"  Errors: {len(results['errors'])}"
+        )
+
+        return results
