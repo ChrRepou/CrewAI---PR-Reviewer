@@ -4,3 +4,9 @@ __pycache__/
 report.md
 .crewai/
 .venv/
+.env.*
+!.env.example
+repository/
+output/
+pr_review_flow.html
+*.pyc

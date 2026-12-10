@@ -13,5 +13,7 @@
   "settings": {
     "verbose": true,
     "allow_delegation": false,
+    "max_iter": 4,
+    "max_retry_limit": 1,
   },
 }

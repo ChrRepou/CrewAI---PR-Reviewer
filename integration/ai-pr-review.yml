@@ -1,0 +1,49 @@
+# Copy to shopflow-demo/.github/workflows/ai-pr-review.yml.
+# Set ref to a trusted commit SHA of the updated reviewer repository.
+name: CrewAI Pull Request Review
+on:
+  pull_request:
+    types: [opened, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: crewai-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout reviewer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ChrRepou/CrewAI---PR-Reviewer
+          ref: REPLACE_WITH_TRUSTED_COMMIT_SHA
+          path: crewai-review
+          persist-credentials: false
+      - name: Checkout PR source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: crewai-review/repository
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Install Python
+        run: uv python install 3.13
+      - name: Install dependencies
+        working-directory: crewai-review
+        run: uv sync --locked --python 3.13
+      - name: Run reviewer
+        working-directory: crewai-review
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_MODE: github
+          PUBLISH_INLINE_COMMENTS: "false"
+        run: uv run --locked python main.py
